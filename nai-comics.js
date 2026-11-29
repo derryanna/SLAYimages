@@ -229,13 +229,27 @@ export function naiStyleTags(styleValue) {
 
 // Split a tag list on commas, keeping NovelAI weight groups whole:
 // "1.5::anime coloring, anime, anime style::, 1.4::nekido::" → two tokens, not four.
-const TAG_TOKEN_RE = /\s*(-?\d*\.?\d+::[\s\S]*?::|[^,]+)/g;
+// A weighted stretch is one token from its first `N::` to the plain `::` that closes it, so the
+// chained form "0.6:: a, 0.2:: b, ::" (each `N::` switches the weight, one closer at the end)
+// reaches NovelAI character for character. A stretch with no closer runs to the end of the text.
+const WEIGHT_OPEN_RE = /(?<![\w.])-?\d*\.?\d+$/;
 function splitTags(s) {
+    const text = cleanTags(s);
     const out = [];
-    for (const m of cleanTags(s).matchAll(TAG_TOKEN_RE)) {
-        const t = m[1].trim();
-        if (t) out.push(t);
+    let cur = '', inWeight = false;
+    const push = () => { const t = cur.trim(); if (t) out.push(t); cur = ''; };
+    for (let i = 0; i < text.length; i++) {
+        if (text[i] === ':' && text[i + 1] === ':') {
+            const opens = WEIGHT_OPEN_RE.test(cur);
+            cur += '::'; i++;
+            if (opens) inWeight = true;
+            else if (inWeight) { inWeight = false; push(); }
+            continue;
+        }
+        if (text[i] === ',' && !inWeight) { push(); continue; }
+        cur += text[i];
     }
+    push();
     return out;
 }
 

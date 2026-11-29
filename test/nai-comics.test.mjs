@@ -369,6 +369,19 @@ test('dedupe keeps NovelAI weight groups whole and compares whole tokens', () =>
     assert.equal(composeNaiNegative('lowres, 1.2::bad hands, extra digits::, lowres', { negative: 'extra digits' }), 'lowres, 1.2::bad hands, extra digits::, extra digits');
 });
 
+test('chained weights ("0.6:: a, 0.2:: b, ::") reach the prompt unchanged', () => {
+    const scene = parseNaiInstruction({ base: '1girl, city' });
+    const chained = '0.6:: artist:min_(120716), 0.2:: kaiaik (zheliakaina), 0.7:: sixii, ::, year 2025, 3:: clean lineart, ::, stunning composition, -3::highly finished, city, text ::, 5::best quality, masterpiece::';
+    assert.equal(composeNaiPrompt(scene, chained), `${chained}, 1girl, city`);
+    // groups glued to each other without commas only get a comma between them
+    assert.equal(composeNaiPrompt(scene, '-1.2::flat color::0.3::3d::0.4::film grain::2d, 0.8::artist:a::0.7::artist:b:: depth'),
+        '-1.2::flat color::, 0.3::3d::, 0.4::film grain::, 2d, 0.8::artist:a::, 0.7::artist:b::, depth, 1girl, city');
+    // a tag ending in a digit closes its group; braces stay as typed; plain repeats still collapse
+    assert.equal(composeNaiPrompt(scene, '1.3::artist:doremi (doremi4704)::, {{{glow, city}}}, {colorful}, city, glow'),
+        '1.3::artist:doremi (doremi4704)::, {{{glow, city}}}, {colorful}, city, glow, 1girl');
+    assert.equal(composeNaiNegative('0.6:: blurry, 1.4:: bad hands, ::, lowres, lowres', {}), '0.6:: blurry, 1.4:: bad hands, ::, lowres');
+});
+
 test('buildNaiPluginBody carries the knobs only when set', () => {
     const i = parseNaiInstruction({ base: '1girl' });
     const plain = buildNaiPluginBody(i, { styleTags: '', negative: '', model: NAI_MODEL_45 });
