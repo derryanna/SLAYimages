@@ -2919,7 +2919,16 @@ function shouldTriggerNaisteraVideoForMessage(messageId, everyN) {
     if (n <= 1) return true;
     return getAssistantMessageOrdinal(messageId) % n === 0;
 }
-function getEndpointPlaceholder(apiType) { if (apiType === 'novelai') return getSettings().novelaiVia === 'proxy' ? 'https://api.example.com' : 'не нужен — токен из SillyTavern'; return ENDPOINT_PLACEHOLDERS[apiType] || 'https://api.example.com'; }
+// «Откуда рисовать» for NovelAI: own account, an OpenAI-style proxy, or Naistera.
+function naiVia(settings = getSettings()) { return settings.novelaiVia === 'proxy' || settings.novelaiVia === 'naistera' ? settings.novelaiVia : 'account'; }
+// The Endpoint field is shared between the routes and usually holds another provider's address,
+// so the Naistera route uses it only when it is a Naistera address; otherwise the public one.
+function naiNaisteraBase(settings = getSettings()) {
+    const raw = String(settings.endpoint || '').trim().replace(/\/+$/, '').replace(/\/api\/generate$/i, '');
+    let host = ''; try { host = new URL(raw).hostname; } catch (_) { }
+    return /naistera/i.test(host) ? raw : 'https://naistera.org';
+}
+function getEndpointPlaceholder(apiType) { if (apiType === 'novelai') { const via = naiVia(); return via === 'proxy' ? 'https://api.example.com' : via === 'naistera' ? 'https://naistera.org' : 'не нужен — токен из SillyTavern'; } return ENDPOINT_PLACEHOLDERS[apiType] || 'https://api.example.com'; }
 function normalizeConfiguredEndpoint(apiType, endpoint) {
     const trimmed = String(endpoint || '').trim().replace(/\/+$/, '');
     if (!trimmed) return apiType === 'naistera' ? DEFAULT_ENDPOINTS.naistera : '';
@@ -4803,10 +4812,16 @@ async function updateNaiKnobsUI() {
     const cost = nl.naiCost({ width: w, height: h, steps: params.steps, refs: pRefsOk && params.allowAnlas ? pRefs.length : 0 });
     const costEl = document.getElementById('slay_novelai_cost');
     const naiProxy = settings.novelaiVia === 'proxy';
-    document.getElementById('slay_novelai_allow_anlas_row')?.classList.toggle('iig-hidden', naiProxy);
+    const naiNaistera = settings.novelaiVia === 'naistera';
+    document.getElementById('slay_novelai_allow_anlas_row')?.classList.toggle('iig-hidden', naiProxy || naiNaistera);
     if (costEl) {
         const size = auto ? 'размер из промпта (до 1 МП)' : `${w}×${h}`;
-        if (naiProxy) {
+        if (naiNaistera) {
+            const v5 = /^nai-diffusion-5/.test(settings.novelaiModel || '');
+            const cap = medium ? 14 : v5 ? 23 : 28;
+            costEl.innerHTML = `<i class="fa-solid fa-route"></i> Через Naistera: ${medium ? 14 : Math.min(params.steps, cap)} шагов${!medium && params.steps > cap ? ` (потолок модели ${cap})` : ''}, размер уйдёт ближайшим соотношением сторон. Списывается баланс Naistera, Anlas не тратятся`;
+            costEl.style.color = '';
+        } else if (naiProxy) {
             costEl.innerHTML = `<i class="fa-solid fa-route"></i> Через прокси: ${size}, ${params.steps} шагов. Списывается квота прокси, Anlas не тратятся${medium ? '. Medium Effort на прокси нет — пойдёт V5 Full' : ''}`;
             costEl.style.color = '';
         } else if (cost.free) {
@@ -5311,6 +5326,45 @@ async function generateImageNovelAIProxy(instr, nc, opts, info = {}) {
     return dataUrl;
 }
 
+// NovelAI model through Naistera: POST {endpoint}/api/generate with the panel's Endpoint + API Key (the Naistera token).
+// Same look as the other routes (library style, negative, steps, CFG, sampler); the size goes as the closest aspect ratio.
+async function generateImageNovelAINaistera(instr, nc, opts, info = {}) {
+    const settings = getSettings();
+    const endpoint = naiNaisteraBase(settings);
+    if (!settings.apiKey) throw new Error('NovelAI через Naistera: вставьте токен Naistera в API Key');
+    const body = nc.buildNaisteraNaiBody(instr, opts);
+    const dropped = (info.dropped || []).join(' и ');
+    if (dropped && naiProxyDroppedWarned !== `naistera:${dropped}`) {
+        naiProxyDroppedWarned = `naistera:${dropped}`;
+        toastr.warning(`Через Naistera ${dropped} не отправляются`, 'SLAY Images', { timeOut: 5000 });
+    }
+    iigLog('INFO', `NovelAI (Naistera): model=${body.model}, ${body.aspect_ratio}, steps=${body.steps}, cfg=${body.scale}${body.cfg_rescale ? `/rescale ${body.cfg_rescale}` : ''}, ${body.sampler}, style=${info.styleName || 'none'}`);
+    iigLog('INFO', `NovelAI prompt: ${body.prompt.slice(0, 300)}`);
+    iigLog('INFO', `NovelAI negative: ${(body.negative_prompt || '').slice(0, 300)}`);
+    let response;
+    try {
+        response = await robustFetch(`${endpoint}/api/generate`, {
+            method: 'POST',
+            headers: buildAuthHeaders(settings.apiKey, { 'Content-Type': 'application/json' }),
+            body: JSON.stringify(body),
+        });
+    } catch (error) {
+        throw new Error(`NovelAI через Naistera: ${endpoint} не ответил (сеть / CORS). ${error?.message || ''}`.trim());
+    }
+    if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        throw new Error(`NovelAI через Naistera (${response.status}): ${text || response.statusText || 'генерация не удалась'}`);
+    }
+    const result = await response.json();
+    if (!result?.data_url) throw new Error('NovelAI через Naistera: в ответе нет картинки (ждали data_url)');
+    let dataUrl = result.data_url;
+    if (instr.bubbles.length) {
+        try { dataUrl = await typesetNaiBubbles(dataUrl, instr, nc); }
+        catch (e) { iigLog('WARN', `NovelAI bubble typesetting failed, saving the raw image: ${e.message}`); }
+    }
+    return dataUrl;
+}
+
 async function generateImageNovelAI(prompt, style, options = {}) {
     const settings = getSettings();
     const ctx = SillyTavern.getContext();
@@ -5322,7 +5376,8 @@ async function generateImageNovelAI(prompt, style, options = {}) {
     // Плагин nai-vibe умеет вайбы, теги качества и персонажные поля V4; без него — родной эндпоинт ST
     // «Через прокси»: the same look (style, negative, knobs) goes to an OpenAI-style images endpoint instead of the NovelAI account.
     const viaProxy = settings.novelaiVia === 'proxy';
-    const viaPlugin = !viaProxy && await novelaiPluginAvailable();
+    const viaNaistera = settings.novelaiVia === 'naistera';
+    const viaPlugin = !viaProxy && !viaNaistera && await novelaiPluginAvailable();
     // Модель на каждую картинку: блок пишет "model": "4.5" | "v5" | "medium" — иначе настройка UI.
     // V5: вайбы выключены + фраза в конец base. 4.5: галочки UI, а если ни одной — домашний набор (ночь: violet+dan).
     const uiVibes = (settings.novelaiVibes || []).filter(v => v.enabled).map(v => ({ name: v.name, strength: v.strength }));
@@ -5340,7 +5395,7 @@ async function generateImageNovelAI(prompt, style, options = {}) {
     const [w0, h0] = nl.resolveNaiSize(settings, instr.aspectRatio, options.aspectRatio || '1:1');
     // Free-tier guard in the UI (the plugin clamps too unless allow_anlas is sent).
     // A proxy counts its own quota, not Anlas: no free-tier clamp there.
-    const tier = nl.enforceFreeTier(w0, h0, params.steps, viaProxy || params.allowAnlas);
+    const tier = nl.enforceFreeTier(w0, h0, params.steps, viaProxy || viaNaistera || params.allowAnlas);
     const { width, height } = tier;
     if (tier.clamped) iigLog('WARN', `NovelAI: ${w0}x${h0} / ${params.steps} шагов ужато до бесплатного лимита (${width}x${height} / ${tier.steps}); поставьте «Разрешить Anlas», чтобы снять ограничение`);
     // Negative: the active library entry (the house negative by default — a blank negative made images visibly cheaper).
@@ -5350,6 +5405,15 @@ async function generateImageNovelAI(prompt, style, options = {}) {
     const styleEntry = nl.activeNaiStyle(settings, model);
     const styleTags = nl.activeNaiStyleTags(settings, model);
     const styleLabel = nl.naiStyleLabel(settings, model);
+    if (viaNaistera) {
+        return noteResultStyle(await generateImageNovelAINaistera(instr, nc, {
+            styleTags, styleSuffix: look.styleSuffix, negative, model, width, height, quality: settings.novelaiQuality !== false,
+            steps: tier.steps, scale: params.scale, sampler: params.sampler, cfgRescale: params.cfg_rescale,
+        }, {
+            styleName: styleEntry ? `«${styleEntry.name}»` : (styleTags ? 'house' : 'none'),
+            dropped: [look.vibes.length ? 'вайбы' : '', (nl.activeNaiPreciseRefs(settings).length || settings.novelaiPortraitRefs) ? 'референсы' : ''].filter(Boolean),
+        }), styleLabel);
+    }
     if (viaProxy) {
         return noteResultStyle(await generateImageNovelAIProxy(instr, nc, {
             styleTags, styleSuffix: look.styleSuffix, negative, model, width, height, quality: settings.novelaiQuality !== false,
@@ -5425,6 +5489,7 @@ function validateSettings() {
     // NovelAI: endpoint/ключ живут в самом ST (API Connections → NovelAI), модель имеет дефолт
     if (settings.apiType === 'novelai') {
         if (settings.novelaiVia === 'proxy' && !(settings.endpoint && settings.apiKey)) throw new Error('Ошибка настроек: для NovelAI через прокси нужны Endpoint и API Key');
+        if (settings.novelaiVia === 'naistera' && !settings.apiKey) throw new Error('Ошибка настроек: для NovelAI через Naistera нужен токен Naistera в поле API Key');
         return;
     }
     const errors = [];
@@ -7395,11 +7460,12 @@ function createSettingsUI() {
                     <div class="flex-row"><label>Тип API</label><select id="slay_api_type" class="flex1"><option value="openai" ${settings.apiType === 'openai' ? 'selected' : ''}>OpenAI-compatible</option><option value="gemini" ${settings.apiType === 'gemini' ? 'selected' : ''}>Gemini-compatible</option><option value="naistera" ${settings.apiType === 'naistera' ? 'selected' : ''}>Naistera</option><option value="novelai" ${settings.apiType === 'novelai' ? 'selected' : ''}>NovelAI (токен из ST)</option><option value="custom" ${settings.apiType === 'custom' ? 'selected' : ''}>Custom (свой URL)</option></select></div>
                     <div class="flex-row ${settings.apiType === 'custom' ? '' : 'iig-hidden'}" id="slay_custom_format_row"><label>Формат запроса</label><select id="slay_custom_body_format" class="flex1"><option value="chat" ${(settings.customBodyFormat || 'chat') === 'chat' ? 'selected' : ''}>chat/completions (мультимодальный)</option><option value="images" ${settings.customBodyFormat === 'images' ? 'selected' : ''}>images/generations (DALL-E style)</option></select></div>
                     <p class="hint ${settings.apiType === 'custom' ? '' : 'iig-hidden'}" id="slay_custom_hint">Custom: в Endpoint вставь <b>полный URL</b> конечной точки (например <i>https://api.xxx/ai/openai/image</i>) — расширение ничего не дописывает. Формат «images/generations» не поддерживает референсы (картинки-рефы не отправляются).</p>
-                    <div class="flex-row ${settings.apiType === 'novelai' && settings.novelaiVia !== 'proxy' ? 'iig-hidden' : ''}" id="slay_endpoint_row"><label>Endpoint</label><input type="text" id="slay_endpoint" class="text_pole flex1" value="${sanitizeForHtml(settings.endpoint)}" placeholder="${getEndpointPlaceholder(settings.apiType)}"></div>
-                    <div class="flex-row ${settings.apiType === 'novelai' && settings.novelaiVia !== 'proxy' ? 'iig-hidden' : ''}" id="slay_api_key_row"><label>API Key</label><input type="password" id="slay_api_key" class="text_pole flex1" value="${sanitizeForHtml(settings.apiKey)}"><div id="slay_key_toggle" class="menu_button iig-key-toggle" title="Show/Hide"><i class="fa-solid fa-eye"></i></div></div>
+                    <div class="flex-row ${settings.apiType === 'novelai' && naiVia(settings) !== 'proxy' ? 'iig-hidden' : ''}" id="slay_endpoint_row"><label>Endpoint</label><input type="text" id="slay_endpoint" class="text_pole flex1" value="${sanitizeForHtml(settings.endpoint)}" placeholder="${getEndpointPlaceholder(settings.apiType)}"></div>
+                    <div class="flex-row ${settings.apiType === 'novelai' && naiVia(settings) === 'account' ? 'iig-hidden' : ''}" id="slay_api_key_row"><label>API Key</label><input type="password" id="slay_api_key" class="text_pole flex1" value="${sanitizeForHtml(settings.apiKey)}"><div id="slay_key_toggle" class="menu_button iig-key-toggle" title="Show/Hide"><i class="fa-solid fa-eye"></i></div></div>
                     <p id="slay_naistera_hint" class="hint ${settings.apiType === 'naistera' ? '' : 'iig-hidden'}">Naistera: вставьте токен из Telegram-бота.</p>
                     <p id="slay_novelai_proxy_hint" class="hint ${settings.apiType === 'novelai' && settings.novelaiVia === 'proxy' ? '' : 'iig-hidden'}">NovelAI через прокси: в Endpoint адрес прокси (без /v1/images/generations), в API Key его ключ. Стиль, негатив, размер, шаги, CFG, сэмплер и сид идут как обычно; персонажи склеиваются в один промпт. Вайбы и референсы в этом формате не отправляются.</p>
-                    <p id="slay_novelai_hint" class="hint ${settings.apiType === 'novelai' && settings.novelaiVia !== 'proxy' ? '' : 'iig-hidden'}">NovelAI: Endpoint и ключ не нужны — токен берётся из SillyTavern (<b>API Connections → NovelAI</b>). Референсы и картинки гардероба не отправляются (ограничение сервера ST), текстовые описания аутфитов работают.</p>
+                    <p id="slay_novelai_naistera_hint" class="hint ${settings.apiType === 'novelai' && settings.novelaiVia === 'naistera' ? '' : 'iig-hidden'}">NovelAI через Naistera: в API Key вставьте токен из Telegram-бота Naistera, адрес не нужен. Стиль и негатив из библиотеки, шаги, CFG и сэмплер идут как обычно; персонажи склеиваются в один промпт, размер уходит ближайшим соотношением сторон. Потолок шагов: V5 — 23, 4.5 — 28. Curated и V4 там нет, вместо них пойдёт Full. Вайбы, референсы и сид не отправляются.</p>
+                    <p id="slay_novelai_hint" class="hint ${settings.apiType === 'novelai' && naiVia(settings) === 'account' ? '' : 'iig-hidden'}">NovelAI: Endpoint и ключ не нужны — токен берётся из SillyTavern (<b>API Connections → NovelAI</b>). Референсы и картинки гардероба не отправляются (ограничение сервера ST), текстовые описания аутфитов работают.</p>
                     <div class="flex-row ${settings.apiType === 'naistera' || settings.apiType === 'novelai' ? 'iig-hidden' : ''}" id="slay_model_row"><label>Модель</label><select id="slay_model_select" class="text_pole flex1 ${settings.manualModel ? 'iig-hidden' : ''}"></select><input type="text" id="slay_model" class="text_pole flex1 ${settings.manualModel ? '' : 'iig-hidden'}" placeholder="название модели" value="${sanitizeForHtml(settings.model || '')}" autocomplete="off" spellcheck="false"><div id="slay_refresh_models" class="menu_button iig-refresh-btn" title="Обновить список"><i class="fa-solid fa-sync"></i></div></div>
                     <label class="checkbox_label ${settings.apiType === 'naistera' || settings.apiType === 'novelai' ? 'iig-hidden' : ''}" id="slay_manual_model_row" style="margin-top:2px;"><input type="checkbox" id="slay_manual_model" ${settings.manualModel ? 'checked' : ''}><span style="font-size:0.85em;opacity:0.85;">Ввести название модели вручную</span></label>
                     <div id="slay_test_connection" class="menu_button iig-test-connection"><i class="fa-solid fa-wifi"></i> Тест</div>
@@ -7418,7 +7484,7 @@ function createSettingsUI() {
                     <div class="flex-row ${settings.apiType === 'naistera' ? '' : 'iig-hidden'}" id="slay_naistera_model_row"><label>Модель Naistera</label><select id="slay_naistera_model" class="flex1"><option value="grok" ${normalizeNaisteraModel(settings.naisteraModel) === 'grok' ? 'selected' : ''}>Grok</option><option value="nano banana" ${normalizeNaisteraModel(settings.naisteraModel) === 'nano banana' ? 'selected' : ''}>Nano Banana</option><option value="grok-pro" ${normalizeNaisteraModel(settings.naisteraModel) === 'grok-pro' ? 'selected' : ''}>Grok Pro</option><option value="novelai" ${normalizeNaisteraModel(settings.naisteraModel) === 'novelai' ? 'selected' : ''}>NovelAI</option></select></div>
                     <div class="flex-row ${settings.apiType === 'naistera' ? '' : 'iig-hidden'}" id="slay_naistera_aspect_row"><label>Соотношение</label><select id="slay_naistera_aspect_ratio" class="flex1"><option value="auto" ${(settings.naisteraAspectRatio || 'auto') === 'auto' ? 'selected' : ''}>Из промпта</option><option value="1:1" ${settings.naisteraAspectRatio === '1:1' ? 'selected' : ''}>1:1</option><option value="3:2" ${settings.naisteraAspectRatio === '3:2' ? 'selected' : ''}>3:2</option><option value="2:3" ${settings.naisteraAspectRatio === '2:3' ? 'selected' : ''}>2:3</option></select></div>
                     <div id="slay_novelai_params" class="${settings.apiType === 'novelai' ? '' : 'iig-hidden'}">
-                    <div class="flex-row" id="slay_novelai_via_row"><label>Откуда рисовать</label><select id="slay_novelai_via" class="flex1"><option value="account" ${settings.novelaiVia === 'proxy' ? '' : 'selected'}>Мой аккаунт NovelAI</option><option value="proxy" ${settings.novelaiVia === 'proxy' ? 'selected' : ''}>Через прокси (images/generations)</option></select></div>
+                    <div class="flex-row" id="slay_novelai_via_row"><label>Откуда рисовать</label><select id="slay_novelai_via" class="flex1"><option value="account" ${naiVia(settings) === 'account' ? 'selected' : ''}>Мой аккаунт NovelAI</option><option value="proxy" ${settings.novelaiVia === 'proxy' ? 'selected' : ''}>Через прокси (images/generations)</option><option value="naistera" ${settings.novelaiVia === 'naistera' ? 'selected' : ''}>Через Naistera</option></select></div>
                     <div class="flex-row" id="slay_novelai_model_row"><label>Модель NovelAI</label><select id="slay_novelai_model" class="flex1"><option value="nai-diffusion-5-full" ${(settings.novelaiModel || 'nai-diffusion-5-full') === 'nai-diffusion-5-full' ? 'selected' : ''}>NAI Diffusion V5 Full</option><option value="nai-diffusion-5-curated" ${settings.novelaiModel === 'nai-diffusion-5-curated' ? 'selected' : ''}>NAI Diffusion V5 Curated</option><option value="nai-diffusion-5-full-medium" ${settings.novelaiModel === 'nai-diffusion-5-full-medium' ? 'selected' : ''}>NAI Diffusion V5 · Medium Effort (14 шагов)</option><option value="nai-diffusion-4-5-full" ${settings.novelaiModel === 'nai-diffusion-4-5-full' ? 'selected' : ''}>NAI Diffusion 4.5 Full</option><option value="nai-diffusion-4-5-curated" ${settings.novelaiModel === 'nai-diffusion-4-5-curated' ? 'selected' : ''}>NAI Diffusion 4.5 Curated</option><option value="nai-diffusion-4-full" ${settings.novelaiModel === 'nai-diffusion-4-full' ? 'selected' : ''}>NAI Diffusion 4 Full</option><option value="nai-diffusion-3" ${settings.novelaiModel === 'nai-diffusion-3' ? 'selected' : ''}>NAI Diffusion 3 (Anime V3)</option></select></div>
                     <label class="checkbox_label" title="Блок naicom пишет &quot;model&quot;: 4.5 / v5 для каждой картинки; выключено — всегда модель выше"><input type="checkbox" id="slay_novelai_model_from_block" ${settings.novelaiModelFromBlock === true ? 'checked' : ''}><span>Модель выбирает блок (иначе всегда эта)</span></label>
                     <div class="flex-row" id="slay_novelai_aspect_row"><label>Размер</label><select id="slay_novelai_aspect_ratio" class="flex1">${NAI_SIZE_OPTIONS.map(o => `<option value="${o.v}" ${(settings.novelaiAspectRatio || 'auto') === o.v ? 'selected' : ''}>${o.l}</option>`).join('')}</select></div>
@@ -8868,9 +8934,12 @@ function bindSettingsEvents() {
         document.getElementById('slay_model_row')?.classList.toggle('iig-hidden', isNaistera || isNovelAI);
         document.getElementById('slay_manual_model_row')?.classList.toggle('iig-hidden', isNaistera || isNovelAI);
         const isNaiProxy = isNovelAI && settings.novelaiVia === 'proxy';
-        document.getElementById('slay_endpoint_row')?.classList.toggle('iig-hidden', isNovelAI && !isNaiProxy);
-        document.getElementById('slay_api_key_row')?.classList.toggle('iig-hidden', isNovelAI && !isNaiProxy);
-        document.getElementById('slay_novelai_hint')?.classList.toggle('iig-hidden', !isNovelAI || isNaiProxy);
+        const isNaiNaistera = isNovelAI && settings.novelaiVia === 'naistera';
+        const isNaiAccount = isNovelAI && !isNaiProxy && !isNaiNaistera;
+        document.getElementById('slay_endpoint_row')?.classList.toggle('iig-hidden', isNaiAccount || isNaiNaistera);
+        document.getElementById('slay_api_key_row')?.classList.toggle('iig-hidden', isNaiAccount);
+        document.getElementById('slay_novelai_hint')?.classList.toggle('iig-hidden', !isNaiAccount);
+        document.getElementById('slay_novelai_naistera_hint')?.classList.toggle('iig-hidden', !isNaiNaistera);
         document.getElementById('slay_novelai_proxy_hint')?.classList.toggle('iig-hidden', !isNaiProxy);
         document.getElementById('slay_novelai_params')?.classList.toggle('iig-hidden', !isNovelAI);
         // The prose style catalogue is for the other APIs; NovelAI has its own tag library.
@@ -9004,7 +9073,7 @@ function bindSettingsEvents() {
         const fmtSel = document.getElementById('slay_custom_body_format');
         if (fmtSel) fmtSel.value = settings.customBodyFormat;
         const naiViaSel = document.getElementById('slay_novelai_via');
-        if (naiViaSel) naiViaSel.value = settings.novelaiVia === 'proxy' ? 'proxy' : 'account';
+        if (naiViaSel) naiViaSel.value = naiVia(settings);
         const naiModelSel = document.getElementById('slay_novelai_model');
         if (naiModelSel) naiModelSel.value = settings.novelaiModel;
         const naiFromBlock = document.getElementById('slay_novelai_model_from_block');
@@ -9178,7 +9247,7 @@ function bindSettingsEvents() {
     document.getElementById('slay_image_size')?.addEventListener('change', (e) => { settings.imageSize = e.target.value; saveSettings(); });
     document.getElementById('slay_naistera_model')?.addEventListener('change', (e) => { settings.naisteraModel = normalizeNaisteraModel(e.target.value); saveSettings(); updateVisibility(); });
     document.getElementById('slay_naistera_aspect_ratio')?.addEventListener('change', (e) => { settings.naisteraAspectRatio = e.target.value; saveSettings(); });
-    document.getElementById('slay_novelai_via')?.addEventListener('change', (e) => { settings.novelaiVia = e.target.value === 'proxy' ? 'proxy' : 'account'; saveSettings(); updateVisibility(); });
+    document.getElementById('slay_novelai_via')?.addEventListener('change', (e) => { settings.novelaiVia = e.target.value === 'proxy' || e.target.value === 'naistera' ? e.target.value : 'account'; saveSettings(); updateVisibility(); });
     document.getElementById('slay_novelai_model')?.addEventListener('change', (e) => { settings.novelaiModel = e.target.value; saveSettings(); updateNaiKnobsUI(); });
     document.getElementById('slay_novelai_model_from_block')?.addEventListener('change', (e) => { settings.novelaiModelFromBlock = e.target.checked; saveSettings(); });
     document.getElementById('slay_novelai_aspect_ratio')?.addEventListener('change', (e) => { settings.novelaiAspectRatio = e.target.value; saveSettings(); updateNaiKnobsUI(); });
@@ -9296,10 +9365,19 @@ function bindSettingsEvents() {
         const currentSettings = getSettings();
         iigLog('INFO', `Test connection: apiType=${currentSettings.apiType}, endpoint=${currentSettings.endpoint}, apiKey=${currentSettings.apiKey ? 'set' : 'empty'}`);
         try {
-            const naiAccount = currentSettings.apiType === 'novelai' && currentSettings.novelaiVia !== 'proxy';
-            if (!currentSettings.endpoint && currentSettings.apiType !== 'naistera' && !naiAccount) throw new Error('Укажите endpoint');
+            const naiAccount = currentSettings.apiType === 'novelai' && naiVia(currentSettings) === 'account';
+            const naiNaistera = currentSettings.apiType === 'novelai' && currentSettings.novelaiVia === 'naistera';
+            if (!currentSettings.endpoint && currentSettings.apiType !== 'naistera' && !naiAccount && !naiNaistera) throw new Error('Укажите endpoint');
             if (!currentSettings.apiKey && !naiAccount) throw new Error('Укажите API key');
-            if (currentSettings.apiType === 'novelai' && !naiAccount) {
+            if (naiNaistera) {
+                // The model list answers with authenticated: true when the token is accepted.
+                const base = naiNaisteraBase(currentSettings);
+                const r = await fetch(`${base}/api/models`, { headers: buildAuthHeaders(currentSettings.apiKey, { Accept: 'application/json' }) }).catch(() => null);
+                const data = r?.ok ? await r.json().catch(() => null) : null;
+                if (data?.authenticated === true) toastr.success('Naistera отвечает, токен принят', 'SLAY Images');
+                else if (data) toastr.warning('Naistera отвечает, но токен не принят. Проверьте API Key.', 'SLAY Images');
+                else toastr.error(`Naistera не ответила${r ? ` (${r.status})` : ''}. Попробуйте позже.`, 'SLAY Images');
+            } else if (currentSettings.apiType === 'novelai' && !naiAccount) {
                 // Proxy route: the model list is the cheapest call that checks both the address and the key.
                 const r = await fetch(`${normalizeApiEndpoint(currentSettings.endpoint)}/v1/models`, { headers: buildAuthHeaders(currentSettings.apiKey) }).catch(() => null);
                 if (r?.ok) toastr.success('Прокси отвечает, ключ принят', 'SLAY Images');

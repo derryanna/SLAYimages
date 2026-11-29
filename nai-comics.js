@@ -373,6 +373,60 @@ export function buildNaiProxyBody(instr, opts = {}) {
     return body;
 }
 
+// ─────────────────────────── NovelAI through Naistera ───────────────────────────
+// Naistera (naistera.org) carries three NovelAI models under its own ids, each with its own step ceiling
+// (GET /api/models). One prompt and one negative, like the proxy route; the size is an aspect ratio only.
+export const NAISTERA_NAI_LIMITS = Object.freeze({
+    'novelai-v4.5': { steps: 28 }, 'novelai-v5': { steps: 23 }, 'novelai-v5-medium': { steps: 14 },
+});
+const NAISTERA_RATIOS = Object.freeze([['1:1', 1], ['3:2', 3 / 2], ['2:3', 2 / 3], ['16:9', 16 / 9], ['9:16', 9 / 16]]);
+
+/** Naistera id for a NovelAI model id. Curated and V4 have no id there: the Full model of the same family stands in. */
+export function naisteraNaiModel(model) {
+    if (isNaiV5Medium(model)) return 'novelai-v5-medium';
+    return isNaiV5(model || NAI_MODEL_V5) ? 'novelai-v5' : 'novelai-v4.5';
+}
+
+/** The ratio Naistera knows that is closest to width × height. */
+export function naisteraAspect(width, height) {
+    const r = Number(width) / Number(height);
+    if (!Number.isFinite(r) || r <= 0) return '1:1';
+    let best = NAISTERA_RATIOS[0];
+    for (const c of NAISTERA_RATIOS) if (Math.abs(Math.log(c[1] / r)) < Math.abs(Math.log(best[1] / r))) best = c;
+    return best[0];
+}
+
+/**
+ * Body for POST {endpoint}/api/generate with a NovelAI model.
+ * Style first, character prompts folded into the prompt, character negatives into the negative.
+ * Steps are cut to the model's ceiling; Medium Effort is pinned (14 steps, Euler Ancestral, no rescale, no negative).
+ */
+export function buildNaisteraNaiBody(instr, opts = {}) {
+    const chars = instr.characters || [];
+    const model = naisteraNaiModel(opts.model);
+    const medium = model === 'novelai-v5-medium';
+    let prompt = [composeNaiPrompt(instr, opts.styleTags, opts.styleSuffix), ...chars.map(c => c.prompt)].filter(Boolean).join(', ');
+    if (opts.quality !== false) prompt = naiQualityTags(prompt);
+    const maxSteps = NAISTERA_NAI_LIMITS[model].steps;
+    const steps = medium ? maxSteps : Math.max(1, Math.min(maxSteps, Math.round(Number(opts.steps) || maxSteps)));
+    const scale = Math.max(0, Math.min(10, Number(opts.scale ?? 5)));
+    const body = {
+        model,
+        prompt,
+        aspect_ratio: naisteraAspect(opts.width, opts.height),
+        steps,
+        sampler: medium ? 'k_euler_ancestral' : (opts.sampler || 'k_euler_ancestral'),
+        scale: Number.isFinite(scale) ? scale : 5,
+    };
+    if (!medium) {
+        const rescale = Number(opts.cfgRescale);
+        if (Number.isFinite(rescale) && rescale > 0) body.cfg_rescale = Math.min(1, rescale);
+        const negative = dedupeTags(splitTags([composeNaiNegative(opts.negative, instr), ...chars.map(c => c.uc || '')].filter(Boolean).join(', '))).join(', ');
+        if (negative) body.negative_prompt = negative;
+    }
+    return body;
+}
+
 // ─────────────────────────── bubble detection ───────────────────────────
 
 // Dilate then erode a binary mask (square element of radius r), in place.

@@ -272,6 +272,8 @@ The prompt block may add `"model": "4.5"`, `"model": "v5"`, `"model": "v5 curate
 
 **NovelAI through a proxy** — «Откуда рисовать» at the top of the NovelAI panel: «Мой аккаунт NovelAI» (the token stored in SillyTavern, as before) or «Через прокси (images/generations)». The proxy route sends the same look to an OpenAI-style `POST {Endpoint}/v1/images/generations` with the panel's Endpoint and API Key: model `novelai/<model id>`, the prompt (library style first, then the scene, then the character prompts folded in), `negative_prompt` (library negative plus the character negatives), `size`, `steps`, `scale`, `sampler`, `cfg_rescale`, `seed`, and `noise_schedule` on 4.5. This format has no field for vibes, Precise Reference or character positions, so those are left out (one warning). Medium Effort has no proxy model id: V5 Full with the panel's knobs is sent instead. The free-tier clamp does not apply; the proxy counts its own quota, not Anlas. Body builder: `buildNaiProxyBody` in `nai-comics.js`.
 
+**NovelAI through Naistera** — the third choice in «Откуда рисовать»: «Через Naistera». Paste the Naistera token into API Key; no address is needed. The request goes to Naistera's `/api/generate` with one of its NovelAI models (V5, V4.5, V5 Medium) and carries the same look as the other routes: the library style and negative, steps, CFG, sampler and CFG rescale. Character prompts are folded into one prompt, the size goes as the closest aspect ratio, steps are cut to the model's ceiling (V5 — 23, V4.5 — 28). Vibes, Precise Reference and the seed are not sent.
+
 ### NovelAI knobs
 
 The «Параметры генерации» section has the NovelAI controls (tables and validation in `nai-library.js`):
