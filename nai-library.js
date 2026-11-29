@@ -342,15 +342,20 @@ export function activeNaiStyleTags(settings, model) {
     return key === 'v5' ? NAI_DEFAULT_STYLE_V5 : NAI_DEFAULT_STYLE_45;
 }
 
-export function activeNaiNegativeEntry(settings) {
+export function activeNaiNegativeEntry(settings, model) {
+    // A style being tried on brings the negative the gallery pairs with it (the card was drawn with both).
+    const t = model === undefined ? null : naiTryStyle(settings, model);
+    if (t?.negative) return { id: '', name: t.negativeName || `К стилю «${t.name}»`, value: t.negative, tryOn: true };
     const id = settings?.naiActiveNegative;
     return id ? findNaiEntry(settings, 'negatives', id) : null;
 }
 
 /** Negative to send: active entry, '' when explicitly none, house constant when missing / broken. */
-export function activeNaiNegativeText(settings) {
+export function activeNaiNegativeText(settings, model) {
+    const e = activeNaiNegativeEntry(settings, model);
+    if (e?.tryOn) return e.value;
     if (settings?.naiActiveNegative === '') return '';
-    return activeNaiNegativeEntry(settings)?.value ?? NAI_DEFAULT_NEGATIVE;
+    return e?.value ?? NAI_DEFAULT_NEGATIVE;
 }
 
 /** Case-insensitive search by name and text. */
@@ -549,6 +554,43 @@ export function parseNaiGallery(text) {
     return { styles, kinds: kindList(j.kinds) };
 }
 
+/**
+ * The gallery's negatives file (`window.NEG = { list: [{ name, styles: [style ids], text }] }`), read as text →
+ * { [style id]: { name, value } } for the negatives paired with a style. Null when it is not that file.
+ */
+export function parseNaiGalleryNegatives(text) {
+    const s = String(text ?? '');
+    const a = s.indexOf('{'), b = s.lastIndexOf('}');
+    if (a < 0 || b <= a) return null;
+    let j;
+    try { j = JSON.parse(s.slice(a, b + 1)); } catch { return null; }
+    if (!j || typeof j !== 'object' || !Array.isArray(j.list)) return null;
+    const out = {};
+    for (const raw of j.list.slice(0, 2000)) {
+        if (!raw || typeof raw !== 'object' || !Array.isArray(raw.styles)) continue;
+        const value = plainLine(raw.text, 4000);
+        if (!value) continue;
+        for (const id of raw.styles.slice(0, 200)) {
+            const gid = String(id ?? '');
+            if (/^[A-Za-z0-9_-]{1,40}$/.test(gid) && !Object.hasOwn(out, gid)) out[gid] = { name: plainLine(raw.name, 120), value };
+        }
+    }
+    return out;
+}
+
+/** Put each paired negative on its gallery style (style.negative / style.negativeName). Returns how many got one. */
+export function attachNaiGalleryNegatives(gallery, byStyle) {
+    let n = 0;
+    for (const st of gallery?.styles || []) {
+        const neg = byStyle && Object.hasOwn(byStyle, st.gid) ? byStyle[st.gid] : null;
+        if (!neg) continue;
+        st.negative = neg.value;
+        st.negativeName = neg.name;
+        n++;
+    }
+    return n;
+}
+
 export function naiGalleryImageUrl(gid) {
     return /^[A-Za-z0-9_-]{1,40}$/.test(String(gid)) ? `${NAI_GALLERY_URL}img/${gid}.webp` : '';
 }
@@ -566,6 +608,12 @@ export function setNaiTryStyle(settings, style) {
     if (!name || !value) return null;
     settings.naiTryStyle = { name, value, model: ['4.5', 'v5', 'any'].includes(style.model) ? style.model : 'any' };
     if (style.gid) settings.naiTryStyle.gid = String(style.gid).slice(0, 40);
+    const negative = plainLine(style.negative, 4000);
+    if (negative) {
+        settings.naiTryStyle.negative = negative;
+        const negativeName = plainLine(style.negativeName, 120);
+        if (negativeName) settings.naiTryStyle.negativeName = negativeName;
+    }
     return settings.naiTryStyle;
 }
 
@@ -580,15 +628,25 @@ export function naiTryStyle(settings, model) {
     const t = settings?.naiTryStyle;
     if (!t || typeof t !== 'object' || !t.name || !t.value) return null;
     if (model !== undefined && t.model !== 'any' && t.model !== naiModelKey(model)) return null;
-    return { id: '', name: String(t.name), value: String(t.value), model: t.model === '4.5' || t.model === 'v5' ? t.model : 'any', gid: t.gid || '', tryOn: true };
+    return { id: '', name: String(t.name), value: String(t.value), model: t.model === '4.5' || t.model === 'v5' ? t.model : 'any', gid: t.gid || '', tryOn: true,
+        negative: typeof t.negative === 'string' ? t.negative : '', negativeName: typeof t.negativeName === 'string' ? t.negativeName : '' };
 }
 
-/** «В библиотеку»: the tried style becomes a library entry (an entry with the same tags is reused), active for its model. */
+/**
+ * «В библиотеку»: the tried style becomes a library entry (an entry with the same tags is reused), active for its model.
+ * Its paired negative comes along the same way (an entry with the same text is reused) and becomes the active negative.
+ */
 export function keepNaiTryStyle(settings, forModel) {
     const t = naiTryStyle(settings);
     if (!t) return null;
     const list = Array.isArray(settings.naiStyles) ? settings.naiStyles : [];
     const entry = list.find(e => e.value === t.value && e.model === t.model) || addNaiEntry(settings, 'styles', { name: t.name, value: t.value, model: t.model });
+    let negativeEntry = null;
+    if (t.negative) {
+        const negs = Array.isArray(settings.naiNegatives) ? settings.naiNegatives : [];
+        negativeEntry = negs.find(e => e.value === t.negative) || addNaiEntry(settings, 'negatives', { name: `К стилю «${t.name}»`, value: t.negative });
+        setActiveNaiNegative(settings, negativeEntry.id);
+    }
     clearNaiTryStyle(settings);
     setActiveNaiStyle(settings, entry.id, forModel);
     return entry;

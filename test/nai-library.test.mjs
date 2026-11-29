@@ -353,3 +353,53 @@ test('naiStyleLabel: library name, house constant, no style', () => {
     assert.equal(naiStyleLabel(s, NAI_MODEL_45), 'без стиля');
     assert.equal(naiStyleLabel({}, NAI_MODEL_V5), 'Домашний');
 });
+
+// ── gallery: the negative paired with a style travels with its try-on ──
+import { parseNaiGalleryNegatives, attachNaiGalleryNegatives } from '../nai-library.js';
+
+const NEG_FILE = 'window.NEG = ' + JSON.stringify({ list: [
+    { id: 'n1', name: 'House', house: true, styles: [], text: 'lowres' },
+    { id: 'n2', name: 'К стилю  «two»', styles: ['PAIRED', 'bad id!', 'PAIRED'], text: ' bad hands,\n {worst quality} ' },
+    { id: 'n3', name: 'later one loses', styles: ['PAIRED'], text: 'other' },
+    { id: 'n4', name: 'no text', styles: ['x1'], text: '' },
+    'junk', null,
+] }) + ';';
+
+test('parseNaiGalleryNegatives: text by style id, read as data', () => {
+    const n = parseNaiGalleryNegatives(NEG_FILE);
+    assert.deepEqual(n, { PAIRED: { name: 'К стилю «two»', value: 'bad hands, {worst quality}' } });
+    for (const bad of ['', 'alert(1)', '{"styles":[]}', 'window.NEG = {list: [}', null]) assert.equal(parseNaiGalleryNegatives(bad), null);
+});
+
+test('try-on brings the paired negative; «В библиотеку» keeps it; a style without one leaves the negative alone', () => {
+    const s = {};
+    ensureNaiLibrary(s);
+    const mine = addNaiEntry(s, 'negatives', { name: 'mine', value: 'my negative' });
+    setActiveNaiNegative(s, mine.id);
+    const g = { styles: [{ gid: 'PAIRED', name: 'Two', value: 'artist:a, {{glow}}', model: 'v5', kinds: [] }, { gid: 'plain', name: 'Plain', value: 'artist:b', model: 'any', kinds: [] }] };
+    assert.equal(attachNaiGalleryNegatives(g, parseNaiGalleryNegatives(NEG_FILE)), 1);
+    assert.equal(attachNaiGalleryNegatives(g, null), 0);
+
+    setNaiTryStyle(s, g.styles[1]);
+    assert.equal(activeNaiNegativeText(s, NAI_MODEL_V5), 'my negative', 'no paired negative → the library one');
+
+    setNaiTryStyle(s, g.styles[0]);
+    assert.equal(activeNaiNegativeText(s, NAI_MODEL_V5), 'bad hands, {worst quality}');
+    assert.equal(activeNaiNegativeEntry(s, NAI_MODEL_V5).tryOn, true);
+    assert.equal(activeNaiNegativeText(s, NAI_MODEL_45), 'my negative', 'a V5 try-on does not touch 4.5');
+    assert.equal(activeNaiNegativeText(s), 'my negative', 'no model given → library pointer, as before');
+    setActiveNaiNegative(s, '');
+    assert.equal(activeNaiNegativeText(s, NAI_MODEL_V5), 'bad hands, {worst quality}', '«Без негатива» does not blank a try-on');
+    assert.equal(activeNaiNegativeText(s, NAI_MODEL_45), '');
+
+    const before = s.naiNegatives.length;
+    const entry = keepNaiTryStyle(s, NAI_MODEL_V5);
+    assert.equal(entry.value, 'artist:a, {{glow}}');
+    assert.equal(s.naiNegatives.length, before + 1);
+    assert.equal(activeNaiNegativeEntry(s).value, 'bad hands, {worst quality}');
+    assert.equal(activeNaiNegativeEntry(s).name, 'К стилю «Two»');
+    assert.equal(s.naiTryStyle, undefined);
+    setNaiTryStyle(s, g.styles[0]);
+    keepNaiTryStyle(s, NAI_MODEL_V5);
+    assert.equal(s.naiNegatives.length, before + 1, 'same text is reused, not duplicated');
+});

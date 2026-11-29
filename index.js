@@ -4826,8 +4826,8 @@ async function updateNaiKnobsUI() {
     }
     const negEl = document.getElementById('slay_novelai_negative_name');
     if (negEl) {
-        const e = nl.activeNaiNegativeEntry(settings);
-        negEl.textContent = e ? e.name : (settings.naiActiveNegative === '' ? 'Без негатива' : 'Домашний (константа)');
+        const e = nl.activeNaiNegativeEntry(settings, settings.novelaiModel);
+        negEl.textContent = e ? (e.tryOn ? `примерка: ${e.name}` : e.name) : (settings.naiActiveNegative === '' ? 'Без негатива' : 'Домашний (константа)');
         negEl.title = e ? e.value : '';
     }
     const hint = document.getElementById('slay_novelai_plugin_hint');
@@ -4965,6 +4965,11 @@ async function openNaiLibraryModal(initialKind = 'styles') {
                 if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 const g = nl.parseNaiGallery(await r.text());
                 if (!g || !g.styles.length) throw new Error('файл галереи не разобрался');
+                // Negatives paired with a style travel with its try-on; the gallery still works without this file.
+                try {
+                    const rn = await fetch(`${nl.NAI_GALLERY_URL}negatives.js`, { credentials: 'omit', cache: 'no-cache' });
+                    if (rn.ok) nl.attachNaiGalleryNegatives(g, nl.parseNaiGalleryNegatives(await rn.text()));
+                } catch (e) { iigLog('WARN', `NovelAI gallery negatives did not load: ${e.message}`); }
                 naiGalleryCache = g;
             }
             gallery = naiGalleryCache;
@@ -5041,7 +5046,7 @@ async function openNaiLibraryModal(initialKind = 'styles') {
             persist(); render();
             const cur = nl.naiModelKey(settings.novelaiModel);
             if (t.model !== 'any' && t.model !== cur) toastr.warning(`«${t.name}» сделан для модели ${modelName(t.model)}, а в настройках сейчас ${modelName(cur)}: на неё примерка не подействует`, 'SLAY Images', { timeOut: 6000 });
-            else toastr.success(`Примеряешь «${t.name}»: следующие картинки пойдут в этом стиле, пока не снимешь`, 'SLAY Images', { timeOut: 3500 });
+            else toastr.success(`Примеряешь «${t.name}»${t.negative ? ' вместе с его негативом' : ''}: следующие картинки пойдут в этом стиле, пока не снимешь`, 'SLAY Images', { timeOut: 3500 });
             return;
         }
         const row = e.target.closest('.iig-nai-row');
@@ -5091,8 +5096,9 @@ async function openNaiLibraryModal(initialKind = 'styles') {
         if (!act) return;
         if (act === 'off') nl.clearNaiTryStyle(settings);
         if (act === 'keep') {
+            const withNegative = !!nl.naiTryStyle(settings)?.negative;
             const entry = nl.keepNaiTryStyle(settings, settings.novelaiModel);
-            if (entry) { view = 'lib'; kind = 'styles'; toastr.success(`«${entry.name}» теперь в библиотеке и включён`, 'SLAY Images', { timeOut: 3000 }); }
+            if (entry) { view = 'lib'; kind = 'styles'; toastr.success(`«${entry.name}» теперь в библиотеке и включён${withNegative ? ', его негатив тоже' : ''}`, 'SLAY Images', { timeOut: 3000 }); }
         }
         persist(); render();
     });
@@ -5338,7 +5344,7 @@ async function generateImageNovelAI(prompt, style, options = {}) {
     const { width, height } = tier;
     if (tier.clamped) iigLog('WARN', `NovelAI: ${w0}x${h0} / ${params.steps} шагов ужато до бесплатного лимита (${width}x${height} / ${tier.steps}); поставьте «Разрешить Anlas», чтобы снять ограничение`);
     // Negative: the active library entry (the house negative by default — a blank negative made images visibly cheaper).
-    const negative = nl.activeNaiNegativeText(settings);
+    const negative = nl.activeNaiNegativeText(settings, model);
     // Style: the library entry active for THIS image's model, sent verbatim (library entries are tags already).
     // The prose catalogue («[STYLE: … Avoid: …]») stays for the other APIs.
     const styleEntry = nl.activeNaiStyle(settings, model);
