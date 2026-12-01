@@ -3101,8 +3101,11 @@ function getCurrentCharacterRefs() {
     // If we have a character selected, use per-character refs
     if (charName) {
         if (!settings.perCharacterRefs[charName]) {
-            // Migrate: if old flat refs exist and this is the first time, copy them
-            if (settings.charRef?.imagePath || settings.userRef?.imagePath || settings.npcReferences?.some?.(n => n?.imagePath || n?.imageBase64)) {
+            // Migrate the old flat refs ONCE, into the first character opened after the update. They have no owner:
+            // copying them into every new character put one portrait into unrelated characters' slots.
+            const firstTime = !settings.flatRefsMigrated && !Object.keys(settings.perCharacterRefs).length;
+            settings.flatRefsMigrated = true;
+            if (firstTime && (settings.charRef?.imagePath || settings.userRef?.imagePath || settings.npcReferences?.some?.(n => n?.imagePath || n?.imageBase64))) {
                 settings.perCharacterRefs[charName] = {
                     charRef: settings.charRef ? { ...settings.charRef } : EMPTY_REFS().charRef,
                     userRef: settings.userRef ? { ...settings.userRef } : EMPTY_REFS().userRef,
