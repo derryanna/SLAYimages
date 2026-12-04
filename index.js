@@ -2835,6 +2835,15 @@ const defaultSettings = Object.freeze({
 
 const MAX_CONTEXT_IMAGES = 3;
 const MAX_GENERATION_REFERENCE_IMAGES = 5;
+// Gemini image models (nano banana) take up to 14 reference pictures in one request;
+// every other route keeps the old cap of 5. Naistera has its own server-side limit, so it stays at 5 too.
+const MAX_GEMINI_REFERENCE_IMAGES = 14;
+function maxGenerationRefs(apiType, model) {
+    if (apiType === 'naistera') return MAX_GENERATION_REFERENCE_IMAGES;
+    const m = String(model || '').toLowerCase();
+    if (apiType === 'gemini' || m.includes('gemini') || /nano[-_ ]?banana/.test(m)) return MAX_GEMINI_REFERENCE_IMAGES;
+    return MAX_GENERATION_REFERENCE_IMAGES;
+}
 const STYLE_BLOCK_RE = /\[\s*style\s*:\s*[^\]]*\]/gi;
 
 function injectStyleBlock(prompt, styleValue) {
@@ -4258,7 +4267,7 @@ async function generateImageOpenAIDirect(prompt, style, referenceImages = [], op
 
     const refLabels = options.refLabels || [];
     const refNames = options.refNames || [];
-    const imgCount = Math.min(referenceImages.length, MAX_GENERATION_REFERENCE_IMAGES);
+    const imgCount = Math.min(referenceImages.length, maxGenerationRefs(settings.apiType, options.model || settings.model));
 
     let response;
     if (imgCount > 0) {
@@ -4323,7 +4332,7 @@ async function generateImageOpenAI(prompt, style, referenceImages = [], options 
     // Build multimodal content with text + all reference images
     const refLabels = options.refLabels || [];
     const refNames = options.refNames || [];
-    const imgCount = Math.min(referenceImages.length, MAX_GENERATION_REFERENCE_IMAGES);
+    const imgCount = Math.min(referenceImages.length, maxGenerationRefs(settings.apiType, options.model || settings.model));
 
     const instructions = [];
     const imageParts = [];
@@ -4441,7 +4450,7 @@ async function generateImageGemini(prompt, style, referenceImages = [], options 
     const refNames = options.refNames || [];
 
     // Build human-readable labels with names
-    const imgCount = Math.min(referenceImages.length, MAX_GENERATION_REFERENCE_IMAGES);
+    const imgCount = Math.min(referenceImages.length, maxGenerationRefs(settings.apiType, options.model || settings.model));
     const instructions = [];
 
     for (let i = 0; i < imgCount; i++) {
@@ -6534,7 +6543,8 @@ async function generateImageWithRetry(prompt, style, onStatusUpdate, options = {
     // downloading/encoding avatars that generateImageOpenAI would then discard.
     const _skipRefs = (settings.apiType === 'custom' && (settings.customBodyFormat || 'chat') === 'images') || settings.apiType === 'novelai';
     if (settings.apiType !== 'naistera' && !_skipRefs) {
-        const canPush = () => referenceImages.length < MAX_GENERATION_REFERENCE_IMAGES;
+        const maxRefs = maxGenerationRefs(settings.apiType, options.model || settings.model);
+        const canPush = () => referenceImages.length < maxRefs;
         const pushRef = (image, label, name = '') => {
             if (!image || !canPush()) return false;
             referenceImages.push(image);
@@ -6663,7 +6673,7 @@ async function generateImageWithRetry(prompt, style, onStatusUpdate, options = {
     // (OpenAI refs now collected in the unified multimodal block above)
 
     // Trim
-    if (referenceImages.length > MAX_GENERATION_REFERENCE_IMAGES) { referenceImages.length = MAX_GENERATION_REFERENCE_IMAGES; refLabels.length = MAX_GENERATION_REFERENCE_IMAGES; refNames.length = MAX_GENERATION_REFERENCE_IMAGES; }
+    { const cap = maxGenerationRefs(settings.apiType, options.model || settings.model); if (referenceImages.length > cap) { referenceImages.length = cap; refLabels.length = cap; refNames.length = cap; } }
     if (referenceDataUrls.length > MAX_GENERATION_REFERENCE_IMAGES) { referenceDataUrls.length = MAX_GENERATION_REFERENCE_IMAGES; naisteraRefLabels.length = MAX_GENERATION_REFERENCE_IMAGES; }
 
     // Video test mode
