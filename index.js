@@ -2836,10 +2836,10 @@ const defaultSettings = Object.freeze({
 const MAX_CONTEXT_IMAGES = 3;
 const MAX_GENERATION_REFERENCE_IMAGES = 5;
 // Gemini image models (nano banana) take up to 14 reference pictures in one request;
-// GPT Image takes 10; every other route keeps the old cap of 5. Naistera has its own server-side limit, so it stays at 5 too.
+// GPT Image takes 16; every other route keeps the old cap of 5. Naistera has its own server-side limit, so it stays at 5 too.
 const MAX_GEMINI_REFERENCE_IMAGES = 14;
-// GPT Image models take several pictures through /v1/images/edits; 10 stays under the model's own limit.
-const MAX_GPT_IMAGE_REFERENCE_IMAGES = 10;
+// GPT Image models take up to 16 pictures through /v1/images/edits (OpenAI's documented limit).
+const MAX_GPT_IMAGE_REFERENCE_IMAGES = 16;
 function maxGenerationRefs(apiType, model) {
     if (apiType === 'naistera') return MAX_GENERATION_REFERENCE_IMAGES;
     const m = String(model || '').toLowerCase();
